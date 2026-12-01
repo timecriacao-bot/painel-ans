@@ -35,6 +35,8 @@ from urllib.request import Request, urlopen
 
 import pandas as pd
 
+import alertas  # regras dos alertas de oportunidade (Maestro 4.0)
+
 BASE = "https://dadosabertos.ans.gov.br/FTP/PDA/"
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "cache"
@@ -234,30 +236,62 @@ def build_benef(months, ufs):
         return j, cached_download(url, CACHE / f"benef_{m}_{uf}.zip")
 
     series, ops, muni = [], {}, []
+    n = len(wanted)
+    hist = {}                 # cod_mun -> beneficiarios do municipio em cada mes (None = mes nao lido)
+    ant = defaultdict(int)    # (cod_mun, operadora) -> beneficiarios 12 meses antes (1o mes da serie)
     with ThreadPoolExecutor(4) as ex:
-        for n, (j, zb) in enumerate(ex.map(dl, jobs), 1):
+        for k, (j, zb) in enumerate(ex.map(dl, jobs), 1):
             m, uf, _ = j
-            print(f"[{n}/{len(jobs)}] {m} {uf}", flush=True)
+            mi = wanted.index(m)
+            print(f"[{k}/{len(jobs)}] {m} {uf}", flush=True)
             agg, mun = process_benef_zip(zb)
             for (u, cd, nm, md, ct), q in agg.items():
-                series.append([wanted.index(m), u, cd, CONTRS.index(ct), q])
+                series.append([mi, u, cd, CONTRS.index(ct), q])
                 ops[cd] = {"n": nm, "m": md}
-            if m == wanted[-1]:
-                for (u, cm, nmun, cd), q in mun.items():
+            lidos = set()
+            for (u, cm, nmun, cd), q in mun.items():
+                cm = str(cm)
+                h = hist.setdefault(cm, [None] * n)
+                if cm not in lidos:  # o mes foi lido para este municipio: comeca do zero, nao do "faltante"
+                    h[mi] = h[mi] or 0
+                    lidos.add(cm)
+                h[mi] += q
+                if mi == 0:
+                    ant[(cm, cd)] += q
+                if m == wanted[-1]:
                     muni.append([u, cm, nmun, cd, q])
-    # municipios: guarda so as 8 maiores operadoras de cada um (o painel so mostra essas)
+    muni, muni_ant = top_operadoras_municipio(muni, ant, hist)
+    print(f"UFs processadas: {sorted({s[1] for s in series})}")
+    vivos = {r[1] for r in muni}  # so os municipios que aparecem no ultimo mes vao para o painel
+    hist = {c: v for c, v in hist.items() if c in vivos}
+    return wanted, series, ops, muni, {"hist": hist, "ant": muni_ant}
+
+
+def top_operadoras_municipio(muni, ant, hist):
+    """Guarda as 8 maiores operadoras de cada municipio no ultimo mes (o painel so mostra essas)
+    e, para comparar com 12 meses antes, os beneficiarios dessas mesmas operadoras no 1o mes.
+    "_outros" fecha o total do municipio nos dois momentos."""
     by_mun = defaultdict(list)
     for r in muni:
         by_mun[(r[0], r[1])].append(r)
-    muni = []
-    for rows in by_mun.values():
+    out, out_ant = [], []
+    for (uf, cm), rows in by_mun.items():
         rows.sort(key=lambda x: -x[4])
-        muni += rows[:8]
+        out += rows[:8]
         resto = sum(r[4] for r in rows[8:])
         if resto:  # mantem o total do municipio correto
-            muni.append([rows[0][0], rows[0][1], rows[0][2], "_outros", resto])
-    print(f"UFs processadas: {sorted({s[1] for s in series})}")
-    return wanted, series, ops, muni
+            out.append([uf, cm, rows[0][2], "_outros", resto])
+        base = hist.get(cm, [None])[0]
+        if base is None:  # municipio sem o mes de 12 meses atras: sem comparacao (nunca estimar)
+            continue
+        guardado = 0
+        for r in rows[:8]:
+            q = ant.get((cm, r[3]), 0)
+            out_ant.append([cm, r[3], q])
+            guardado += q
+        if base - guardado > 0:
+            out_ant.append([cm, "_outros", base - guardado])
+    return out, out_ant
 
 
 # ---------------------------------------------------------------- NIP e financeiro
@@ -464,6 +498,7 @@ UF_IBGE = {"11": "RO", "12": "AC", "13": "AM", "14": "RR", "15": "PA", "16": "AP
            "28": "SE", "29": "BA", "31": "MG", "32": "ES", "33": "RJ", "35": "SP", "41": "PR",
            "42": "SC", "43": "RS", "50": "MS", "51": "MT", "52": "GO", "53": "DF"}
 SIDRA_POP = "https://apisidra.ibge.gov.br/values/t/6579/n3/all/v/9324/p/all"
+SIDRA_POP_MUN = "https://apisidra.ibge.gov.br/values/t/6579/n6/all/v/9324/p/last"
 
 
 def build_pop_ibge():
@@ -480,6 +515,29 @@ def build_pop_ibge():
     except Exception as e:  # noqa
         print("AVISO: falha lendo populacao do IBGE (SIDRA 6579):", e)
         return {}
+
+
+def build_pop_municipios():
+    """Populacao residente estimada por municipio (IBGE, SIDRA 6579, ultimo ano publicado).
+    Devolve {"ano": "2025", "fonte": ..., "v": {cod6: pessoas}}. O codigo do IBGE tem 7 digitos;
+    a ANS usa os 6 primeiros, por isso a chave e cortada em 6. Falhou: devolve None (o painel
+    mostra "—" na cobertura do municipio; nunca estimamos)."""
+    try:
+        rows = json.loads(http_get(SIDRA_POP_MUN).decode("utf-8"))[1:]
+        v, ano = {}, None
+        for r in rows:
+            cod, q = str(r.get("D1C", "")), str(r.get("V", ""))
+            if len(cod) >= 6 and q.isdigit():
+                v[cod[:6]] = int(q)
+                ano = str(r.get("D3C") or ano)
+        if len(v) < 5000:  # o Brasil tem 5.570 municipios: lista curta = resposta incompleta
+            print(f"AVISO: populacao por municipio veio incompleta ({len(v)}); nao sera usada.")
+            return None
+        print(f"Populacao IBGE por municipio: {len(v)} municipios, {ano}")
+        return {"ano": ano, "fonte": f"IBGE, estimativa de populacao {ano} (SIDRA 6579)", "v": v}
+    except Exception as e:  # noqa
+        print("AVISO: falha lendo populacao por municipio do IBGE (SIDRA 6579):", e)
+        return None
 
 
 def build_cobertura():
@@ -579,11 +637,19 @@ def build_demo(months):
                 for ci in range(3):
                     q = int(size * share * f * [0.2, 0.55, 0.25][ci] / 3)
                     series.append([mi, uf, cd, ci, max(q, 0)])
-    muni = []
+    muni, hist, ant, pop_mun = [], {}, [], {"ano": "2025", "fonte": "IBGE (demo)", "v": {}}
     for uf in UFS:
         for k in range(8):
-            for cd in random.sample(list(ops), 6):
-                muni.append([uf, f"{uf}{k:03d}", f"Município Demo {uf}-{k + 1}", cd, random.randint(200, 40_000)])
+            cm = f"{UFS.index(uf) + 11}{k:04d}"
+            tend = random.uniform(-0.06, 0.2)
+            linhas = [[uf, cm, f"Município Demo {uf}-{k + 1}", cd, random.randint(200, 40_000)] for cd in random.sample(list(ops), 6)]
+            muni += linhas
+            tot = sum(r[4] for r in linhas)
+            hist[cm] = [int(tot / (1 + tend * (months - 1 - mi) / (months - 1))) for mi in range(months)]
+            for r in linhas:
+                ant.append([cm, r[3], int(r[4] * hist[cm][0] / tot * random.uniform(0.8, 1.2))])
+            if not (uf == "AP" and k == 0):  # simula municipio sem populacao do IBGE
+                pop_mun["v"][cm] = int(tot / random.uniform(0.08, 0.45))
     refs = {"igr": "2025-10 a 2026-09", "idss": "2025", "prud": "2026-06-30"}
     cob = {"periodo": "2026", "arquivo": "demo", "ufs": {}}
     for uf in UFS:
@@ -593,7 +659,7 @@ def build_demo(months):
         pop = random.randint(600_000, 46_000_000)
         cob["ufs"][uf] = {"med": int(pop * random.uniform(0.05, 0.38)), "odo": int(pop * random.uniform(0.03, 0.2)),
                           "pop": pop, "pop_fonte": "IBGE 2026"}
-    return wanted, series, ops, muni, nip, fin, igr, idss, prud, refs, cob
+    return wanted, series, ops, muni, {"hist": hist, "ant": ant}, pop_mun, nip, fin, igr, idss, prud, refs, cob
 
 
 # ---------------------------------------------------------------- main
@@ -611,10 +677,11 @@ def main():
         return
 
     if a.demo:
-        wanted, series, ops, muni, nip, fin, igr, idss, prud, refs, cob = build_demo(a.months)
+        wanted, series, ops, muni, muni_m, pop_mun, nip, fin, igr, idss, prud, refs, cob = build_demo(a.months)
     else:
         ufs = [u.strip().upper() for u in a.ufs.split(",") if u.strip()]
-        wanted, series, ops, muni = build_benef(a.months, ufs)
+        wanted, series, ops, muni, muni_m = build_benef(a.months, ufs)
+        pop_mun = build_pop_municipios()
         nip, fin = build_nip(), build_fin()
         igr, r_igr = build_igr()
         idss, r_idss = build_idss()
@@ -631,6 +698,8 @@ def main():
         "ops": ops,
         "series": series,
         "muni": muni,
+        "muni_m": muni_m,
+        "pop_mun": pop_mun,
         "nip": nip,
         "fin": fin,
         "igr": igr,
@@ -640,6 +709,9 @@ def main():
         "cob": cob,
         "renda": load_renda(),
     }
+    # por ultimo no arquivo: o Maestro le os alertas do fim do .gz, sem abrir o arquivo inteiro
+    payload["alertas"] = alertas.gerar(wanted, series, ops, muni, muni_m, igr, cob, payload["renda"])
+    print(f"Alertas de oportunidade: {len(payload['alertas'])}")
     txt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     out = HERE / "data.js"
     out.write_text("window.ANS_DATA = " + txt + ";", encoding="utf-8")
