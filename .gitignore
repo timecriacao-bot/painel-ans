@@ -1,0 +1,8 @@
+__pycache__/
+cache/
+*.zip
+data.json*
+data.js
+modelo-comissoes.xlsx
+sinais.json.gz
+teste-*-por-uf.json
