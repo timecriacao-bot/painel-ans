@@ -1,0 +1,56 @@
+name: Teste dos sinais (24 meses contra a ANS)
+
+# Rode na mão (Actions > Teste dos sinais > Run workflow) uma vez, e depois a cada 6 meses.
+# Baixa 27 meses da ANS, do Caged e das empresas abertas e diz se cada sinal antecipa os beneficiários
+# empresariais da ANS. O resultado vai para o Maestro junto com os sinais; sinal que não antecipa vira só contexto.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: painel-ans
+  cancel-in-progress: false
+
+jobs:
+  teste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pandas openpyxl py7zr
+      - uses: actions/cache@v4
+        with:
+          path: cache
+          key: ans-cache-${{ github.run_id }}
+          restore-keys: ans-cache-
+
+      - name: Sinais com o teste de 24 meses
+        run: python sinais.py --teste
+
+      - name: Guardar o resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: teste-dos-sinais
+          path: |
+            sinais.json.gz
+            teste-caged-por-uf.json
+            teste-cnpj-por-uf.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Enviar ao Maestro
+        env:
+          PAINEL_URL: ${{ secrets.RAMO_PAINEL_URL }}
+          PAINEL_TOKEN: ${{ secrets.RAMO_PAINEL_TOKEN }}
+        run: |
+          codigo=$(curl -sS --retry 3 --retry-delay 15 --max-time 600 -o resposta.txt -w "%{http_code}" \
+            -X POST "${PAINEL_URL%/}/?r=api/upload&arquivo=sinais" \
+            -H "X-Ramo-Token: $PAINEL_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary "@sinais.json.gz") || codigo="000"
+          echo "HTTP $codigo: $(head -c 300 resposta.txt 2>/dev/null)"
+          [ "$codigo" = "200" ] || { echo "::error::O Maestro não aceitou o arquivo (HTTP $codigo)."; exit 1; }

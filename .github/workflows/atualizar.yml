@@ -21,7 +21,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pandas openpyxl
+      - run: pip install pandas openpyxl py7zr
       - uses: actions/cache@v4
         with:
           path: cache
@@ -32,6 +32,12 @@ jobs:
       - name: Baixar e processar dados da ANS e do IBGE
         run: python ans_update.py
 
+      # 5.21: Sinais do mês (Novo Caged e empresas abertas). Se uma fonte estiver fora do ar, a ANS segue normalmente.
+      - name: Sinais do mês (Caged e empresas abertas)
+        id: sinais
+        continue-on-error: true
+        run: python sinais.py
+
       # Cópia de segurança por 7 dias: se o envio falhar, baixe aqui e use o "Envio manual" do painel (Administração > Dados e envio).
       - name: Guardar cópia dos arquivos
         uses: actions/upload-artifact@v4
@@ -40,7 +46,9 @@ jobs:
           path: |
             data.json.gz
             modelo-comissoes.xlsx
+            sinais.json.gz
           retention-days: 7
+          if-no-files-found: warn
 
       - name: Enviar ao painel
         env:
@@ -75,4 +83,5 @@ jobs:
           falhou=0
           enviar dados data.json.gz || falhou=1
           enviar modelo modelo-comissoes.xlsx || falhou=1
+          if [ -f sinais.json.gz ]; then enviar sinais sinais.json.gz || falhou=1; else echo "::warning::sinais.json.gz não foi gerado nesta rodada (veja o passo Sinais do mês)."; fi
           exit $falhou
